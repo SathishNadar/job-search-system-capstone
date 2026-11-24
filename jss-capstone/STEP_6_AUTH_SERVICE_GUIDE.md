@@ -328,3 +328,125 @@ Both handle the exact same event (**`403 Forbidden`**), at **two different place
    * **The Catch-All Gotcha:** If `GlobalExceptionHandler` has `@ExceptionHandler(Exception.class)` (our 500 handler) WITHOUT an explicit `@ExceptionHandler(AccessDeniedException.class)` (or without rethrowing it), Spring swallows the `403` and returns **`500 Internal Server Error`**!
    * Because our remaining 4 endpoints (`register`, `login`, `validate`, `me`) do not use role-restricted `@PreAuthorize` rules yet, neither is needed unless you add a `@PreAuthorize` method later—keeping `CustomAccessDeniedHandler` cleanly wired in `SecurityConfig` is standard Spring Security hygiene.
 
+---
+
+### Doubt 17: What is `jwt.secret`, is `86400000` microseconds or milliseconds, and how is the secret key actually kept secret?
+1. **Milliseconds vs Microseconds:** `jwt.expiration=86400000` is in **milliseconds** ($24 \times 60 \times 60 \times 1000 = 86,400,000\text{ ms} = 24\text{ hours}$).
+2. **What gets signed vs encoded:**
+   * Header + Payload are **Base64Url-encoded**.
+   * `secretKey` (`Keys.hmacShaKeyFor(...)`) is fed into **HMAC-SHA256** along with `encodedHeader + "." + encodedPayload` to **compute Part 3 (Signature)**.
+3. **What IS `jwt.secret`?**
+   * It is an arbitrary private passphrase converted to UTF-8 bytes to construct an HMAC-SHA256 `SecretKey` (must be $\ge 256\text{ bits} / 32\text{ bytes}$). Think of it as the **royal wax seal stamp** kept strictly on backend servers (`auth-service` + `api-gateway`)—never sent to browsers or mobile clients.
+4. **How it stays secret in Local Dev vs. Production:**
+   * **Local Dev:** Hardcoding a sample value in `application.properties` (`JSSMicroservicesJWTSecretKey2026AuthServiceSecure`) lets the project run immediately without extra OS config (just like `spring.datasource.password=root`).
+   * **Real Production (Environment Variables):** Never commit a live production key to GitHub! Instead, production apps use `jwt.secret=${JWT_SECRET:local_dev_fallback}` where DevOps injects the true random production key via an OS/Kubernetes/AWS environment variable (`JWT_SECRET`).
+
+---
+
+### Doubt 18: Is there a hidden unique key somewhere else inside Java/SHA256, or is the text in `jwt.secret=...` literally the key itself?
+* **There is NO separate hidden key anywhere else!** That exact string in `application.properties` (`jwt.secret=...`) **IS literally the cryptographic key**!
+* **How Java turns that text into an HMAC-SHA256 key (`JwtUtil.java`):**
+  1. `secretKey.getBytes(StandardCharsets.UTF_8)` converts every character (`'J'`, `'S'`, `'S'`, ...) into raw binary bytes (`74, 83, 83, ...` — 49 bytes = 392 bits).
+  2. `Keys.hmacShaKeyFor(...)` wraps those exact bytes into a `javax.crypto.SecretKey` used directly by HMAC-SHA256.
+  3. Notice HMAC-SHA256 **signs** (hashes + mixes with those bytes) rather than encrypting!
+* **Why we don't let Java auto-generate a random hidden key inside RAM:**
+  1. Every restart of `auth-service` would generate a new key and break all active users' JWTs.
+  2. **`api-gateway` (Port 8080)** is a separate Java microservice—it needs the **exact same `jwt.secret` bytes** configured in its properties so it can verify tokens issued by `auth-service`!
+* *(Note: Readable text works mathematically because computers only see bytes, though production keys are usually random 256-bit hex/Base64 strings like `openssl rand -hex 32` so hackers cannot guess words.)*
+
+---
+
+### Doubt 19: Deep-Dive into `@Configuration`, `@EnableWebSecurity`, and `@EnableMethodSecurity` on `SecurityConfig.java`
+
+1. **`@Configuration` (Spring IoC Bean Factory + CGLIB Singleton Proxy):**
+   * **What it provides:** Marks `SecurityConfig` as a source of `@Bean` definitions (`passwordEncoder`, `authenticationProvider`, `authenticationManager`, `securityFilterChain`).
+   * **Why it's efficient:** Wraps `SecurityConfig` in a **CGLIB subclass proxy** (`proxyBeanMethods = true`). When `authenticationProvider()` calls `passwordEncoder()`, Spring intercepts the method call and injects the **exact same Singleton `BCryptPasswordEncoder`** instance instead of creating a duplicate object!
+   * **If removed:** Spring ignores `SecurityConfig` completely—`AuthServiceImpl` crashes with `NoSuchBeanDefinitionException: PasswordEncoder`, and Spring Security reverts to its default auto-generated HTML login screen with a console random password! (Using `@Component` instead of `@Configuration` breaks CGLIB proxying and instantiates duplicate `PasswordEncoder` beans.)
+
+2. **`@EnableWebSecurity` (Web Security Filter Chain Switch):**
+   * **What it provides:** Imports `WebSecurityConfiguration`, activating Spring Security's `FilterChainProxy` across Tomcat servlet requests and enabling optional filter debugging (`@EnableWebSecurity(debug = true)`).
+   * **If removed:** In plain Spring MVC, HTTP security breaks completely. In Spring Boot 3, `SecurityAutoConfiguration` *auto-enables* it if a `SecurityFilterChain` bean exists—yet writing `@EnableWebSecurity` explicitly guarantees consistent behavior in test slices (`@WebMvcTest`) and signals clearly that this class owns web HTTP security.
+
+3. **`@EnableMethodSecurity` (AOP Method-Level RBAC Switch — Spring Security 6):**
+   * **What it provides:** Replaces Spring Security 5's deprecated `@EnableGlobalMethodSecurity(prePostEnabled = true)`. Wraps controller/service methods with AOP proxies so `@PreAuthorize("hasRole('EMPLOYER')")` and `@PostAuthorize` work directly on Java methods using SpEL.
+   * **If removed:** Spring Boot does **not** enable method security automatically! Any `@PreAuthorize` annotation on a controller/service method is **silently ignored with zero startup warning and zero runtime protection!** (Note: our current 4 `auth-service` endpoints don't use role-specific `@PreAuthorize` yet, so `@EnableMethodSecurity` keeps method-level RBAC enabled and ready for future role-restricted endpoints.)
+
+---
+
+### Doubt 20: Where does `@PreAuthorize("hasRole('EMPLOYER')")` get the Role from, and what does the API caller pass?
+1. **What the caller passes in HTTP:**
+   * The caller **never** passes `"role": "EMPLOYER"` as a separate header or query param (that would be trivial to spoof!).
+   * They **only** pass their signed token in one header: `Authorization: Bearer <jwt_token>`.
+2. **The 5-Step Relay Chain inside `auth-service`:**
+   * **Step 1 (`JwtAuthenticationFilter.java`):** Reads `Authorization: Bearer <token>`, validates signature/expiry via `JwtUtil`, and extracts `username`.
+   * **Step 2 (`CustomUserDetailsService.java`):** Looks up the `User` row in `auth_db` and prepends `"ROLE_"` to build `new SimpleGrantedAuthority("ROLE_" + user.getRole())` (`"ROLE_EMPLOYER"`).
+   * **Step 3 (`JwtAuthenticationFilter.java`):** Packs `userDetails` + `userDetails.getAuthorities()` into `UsernamePasswordAuthenticationToken` and stores it inside `SecurityContextHolder.getContext().setAuthentication(authToken)`.
+   * **Step 4 (`@PreAuthorize` AOP Proxy):** Before executing the controller method, Spring inspects `SecurityContextHolder.getContext().getAuthentication().getAuthorities()`.
+   * **Step 5 (`hasRole('EMPLOYER')` Check):** Spring Security's `hasRole('EMPLOYER')` automatically prepends `"ROLE_"` and verifies whether `"ROLE_EMPLOYER"` exists in those authorities (returns `200 OK` if matched, throws `AccessDeniedException` $\rightarrow$ `403` otherwise).
+3. **In Step 7 (`api-gateway`):** Since the Gateway doesn't connect directly to `auth_db`, it extracts the `"role"` claim embedded inside the JWT itself (`JwtUtil.extractRole(token)`) without any database query!
+
+---
+
+### Doubt 21: Why does `SecurityConfig` expose `AuthenticationManager` if we only have one `AuthenticationProvider`? Can `AuthServiceImpl` call `AuthenticationProvider` directly?
+1. **Can `AuthServiceImpl` call `AuthenticationProvider` directly?**
+   * Technically yes (`provider.authenticate(...)` works for a single `DaoAuthenticationProvider`), **but Spring Security deliberately separates `AuthenticationManager` (Coordinator) from `AuthenticationProvider` (Worker)**.
+2. **Why `AuthenticationManager` (`ProviderManager`) is worth keeping:**
+   * **Credential Erasure & Audit Events:** `ProviderManager` automatically wipes the raw plaintext password from the returned `Authentication` object (`eraseCredentials()`) after verification and fires Spring Security's `AuthenticationSuccessEvent` / `Failure` audit hooks. Calling a provider directly skips those `ProviderManager` safeguards.
+   * **Loose Coupling / Future Extensibility (Open/Closed Principle):** `AuthServiceImpl` only talks to the standard `AuthenticationManager` interface—never directly to MySQL/DAO logic. When you add Email OTP login (your Future Scope!) or Google OAuth2 later, you just add another `AuthenticationProvider` bean without touching a single line of `AuthServiceImpl`!
+   * **SecurityFilterChain Integration:** Notice `SecurityFilterChain` uses `authenticationProvider()` inside its chain while `AuthServiceImpl` calls `authenticationManager()`. In Spring Boot 3, `AuthenticationConfiguration.getAuthenticationManager()` automatically discovers our `DaoAuthenticationProvider`.
+
+---
+
+### Doubt 22: Where do `ProviderManager`, `eraseCredentials()`, and `AuthenticationEventPublisher` actually live if we didn't write them in `SecurityConfig.java`?
+* **They live inside Spring Security's library JAR (`spring-security-core-6.3.4.jar`), already written for you!**
+* `AuthenticationManager` is only a Java **interface** (`Authentication authenticate(Authentication)`). When `SecurityConfig.java` executes `return config.getAuthenticationManager()`, Spring returns a concrete instance of **`org.springframework.security.authentication.ProviderManager`**.
+* **What `ProviderManager.authenticate(...)` executes automatically inside the JAR:**
+  1. Iterates through its `List<AuthenticationProvider>` (containing your `DaoAuthenticationProvider`).
+  2. On success, checks its internal flag `eraseCredentialsAfterAuthentication` (default `true`) and calls `CredentialsContainer.eraseCredentials()`, setting the password field inside the returned `Authentication` token to `null` in RAM so plaintext credentials never linger in memory/logs.
+  3. Calls `AuthenticationEventPublisher.publishAuthenticationSuccess(...)` (or `publishAuthenticationFailure(...)` via `prepareException` on wrong password), letting any `@EventListener` in the app audit logins or track failed login attempts without touching `AuthServiceImpl`.
+
+---
+
+### Doubt 23: What does `@SecurityRequirements()` do in `AuthController.java` and why is it only on public endpoints?
+* **Swagger UI Documentation Only (Zero Runtime Security Effect):**
+  `@SecurityRequirements()` comes from `io.swagger.v3.oas.annotations.security`, NOT Spring Security (`SecurityConfig.java` still controls real access with `.permitAll()` / `.authenticated()`).
+* **How it pairs with `OpenApiConfig.java`:**
+  1. In `OpenApiConfig.java`, `.addSecurityItem(new SecurityRequirement().addList("JWT AUTHORIZATION"))` tells Swagger UI to **globally mark every endpoint as requiring a Bearer JWT**.
+  2. Placing an empty `@SecurityRequirements()` on `/register`, `/login`, and `/validate` overrides that global rule with an empty security array (`security: []`), telling Swagger UI **"This endpoint is public—do not require or attach a Bearer token"**.
+  3. `/me` does **not** have `@SecurityRequirements()`, so it keeps inheriting the global `"JWT AUTHORIZATION"` requirement and automatically receives the `Authorization: Bearer <token>` header in Swagger UI.
+
+---
+
+### Doubt 24: How does `GET /api/auth/validate` work, why don't `/login` and `/register` need it, and is it middleware?
+1. **How `/api/auth/validate` works (`AuthController.java` + `AuthServiceImpl.java`):**
+   * Accepts an existing JWT either via `?token=...` query parameter or `Authorization: Bearer ...` header (`rawToken`).
+   * Strips `"Bearer "` if present, calls `jwtUtil.validateToken(cleanToken)` to verify the HMAC-SHA256 signature and expiration timestamp.
+   * If valid: extracts `userId`, `username`, and `role` claims and returns `TokenValidationResponseDTO` (`200 OK`).
+   * If missing, tampered, or expired: throws `UnauthorizedException` (`401 Unauthorized`).
+2. **Why `/register` and `/login` do NOT need `/validate`:**
+   * Before registering or logging in, the client does **not possess a JWT yet**—`/register` and `/login` are the **issuers** that generate a brand-new JWT after validating user details and BCrypt passwords.
+3. **Is `/validate` middleware?**
+   * **No!** The real **middleware** inside `auth-service` is **`JwtAuthenticationFilter`** (which runs automatically before protected endpoints like `/me` without ever hitting `/validate`).
+   * `/validate` is strictly a **public API endpoint** used either:
+     1. As a **testing/debugging inspector** in Swagger/Bruno to verify tokens & inspect claims, OR
+     2. As a remote verification endpoint if an external service without `jwt.secret` ever needed to verify a token over HTTP (whereas our Step 7 `api-gateway` will share `jwt.secret` and validate locally in RAM).
+
+---
+
+### Doubt 25: Why does `/validate` accept both `Authorization` header AND `?token=` query param, and is `?token=` safe?
+* **Why `?token=` was added:** Because `@SecurityRequirements()` was placed on `/validate` in `AuthController.java`, Swagger UI does not automatically attach the `Authorization: Bearer` header to `/validate`—so `?token=` provided an easy input box in Swagger's *"Try it out"* form to paste valid/tampered tokens.
+* **Why Header-only (`Authorization: Bearer`) is strictly better in real production:**
+  1. **URL Security Risk:** Query parameters (`?token=eyJ...`) get stored in **browser history, Nginx/Tomcat access logs, proxy logs, and HTTP `Referer` headers**, creating a token leakage risk.
+  2. **Automatic Transport:** Real clients (Swagger once authorized, Bruno/Postman Auth tab, React/Axios interceptors) attach `Authorization: Bearer` headers automatically—never query strings.
+* **Best Practice:** Removing `?token=` and `@SecurityRequirements()` from `/validate` restricts token transmission strictly to the standard `Authorization: Bearer` header.
+
+---
+
+### Doubt 26: Why keep `findByUsername` alongside `findByUsernameOrEmail` in `UserRepository`?
+1. **Where each is called:**
+   * `findByUsernameOrEmail(...)`: Called during **Login** (`CustomUserDetailsService` and `AuthServiceImpl.login`), where the caller might type *either* a username or an email.
+   * `findByUsername(...)`: Called in `AuthServiceImpl.getCurrentUser(...)` for **`GET /api/auth/me`**.
+2. **Why `/me` uses `findByUsername`:**
+   * Even if a user logged in with email, `JwtUtil.generateToken` always embeds **`user.getUsername()`** into the JWT `sub` claim.
+   * Thus `authentication.getName()` on `/me` is guaranteed to be strictly a `username`—allowing MySQL to run a direct single-index lookup (`WHERE username = ?`) without an unnecessary `OR email = ?` condition. *(Technically, calling `findByUsernameOrEmail(username, username)` would also work if you preferred fewer repository methods).*
+
