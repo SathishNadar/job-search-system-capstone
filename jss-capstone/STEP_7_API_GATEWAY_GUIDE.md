@@ -14,8 +14,7 @@ Key Scope & Design Choices (Locked for Single-Gateway Simplicity):
 2. **Spring Cloud Gateway Server MVC (Apache Tomcat):** Uses **`spring-cloud-starter-gateway-mvc`** (`4.1.5` in our Spring Cloud `2023.0.3` BOM) rather than Netty/WebFlux, keeping `OncePerRequestFilter`, `HttpServletRequest`, and `HttpServletResponse` syntax identical to Services `8081`–`8087`.
 3. **Dynamic Eureka Service Routing (`lb://`):** Resolves `lb://auth-service`, `lb://employer-service`, `lb://jobseeker-service`, `lb://job-service`, `lb://application-service`, and `lb://messaging-service` dynamically from Eureka (`8761`) via Spring Cloud LoadBalancer.
 4. **Centralized JWT + Role-Based Access Control (RBAC):** Validates HMAC-SHA256 tokens locally in RAM using `auth-service`'s shared `jwt.secret`, enforces `EMPLOYER` vs `JOB_SEEKER` rules across all protected routes, and forwards trusted `X-Auth-*` identity headers downstream without modifying existing microservices or breaking OpenFeign calls.
-5. **Lightweight In-Memory Rate Limiting:** Single-JVM `ConcurrentHashMap<String, TokenBucket>` inside a `OncePerRequestFilter` blocks brute-force logins and request bursts with **`429 Too Many Requests`**.
-6. **Centralized Logging, CORS & Uniform Errors:** Single-line traffic timing logs, global CORS handling for browser frontends, and our exact **5-field `ErrorResponse` JSON** envelope (`401`, `403`, `429`).
+5. **Uniform Errors:** Returns our exact **5-field `ErrorResponse` JSON** envelope (`401`, `403`). *(Rate Limiting, CORS, custom request logging, record ownership, and automated tests are documented in Future Scope.)*
 
 ---
 
@@ -30,7 +29,7 @@ Key Scope & Design Choices (Locked for Single-Gateway Simplicity):
 | **Load Balancing** | `spring-cloud-starter-loadbalancer` (`lb://service-name` URI scheme) |
 | **Service Discovery** | Eureka Client registered as **`API-GATEWAY`** (`http://localhost:8761/eureka/`) |
 | **JWT Library** | `io.jsonwebtoken:jjwt` (`0.12.6` — HS256 verification matching `auth-service`) |
-| **Filter Chain Stack** | Servlet `OncePerRequestFilter` (`CorsFilter` -> `LoggingFilter` -> `RateLimitFilter` -> `JwtAuthenticationFilter`) |
+| **Filter Chain Stack** | Servlet `OncePerRequestFilter` (`JwtAuthenticationFilter`) |
 | **YAML Route Key** | `spring.cloud.gateway.mvc.routes` |
 | **Lombok** | `@Data`, `@NoArgsConstructor`, `@AllArgsConstructor`, `@Builder`, `@RequiredArgsConstructor` |
 
@@ -42,7 +41,7 @@ Key Scope & Design Choices (Locked for Single-Gateway Simplicity):
 
 ## 3. Package & Module Structure
 
-Keeping `api-gateway` minimal, clear, and zero-bloat (**10 clean files + `pom.xml` + `application.yml`**):
+Keeping `api-gateway` minimal, clear, and zero-bloat (**6 clean Java files + `pom.xml` + `application.yml`**):
 
 ```text
 jss-capstone/api-gateway/
@@ -51,14 +50,11 @@ jss-capstone/api-gateway/
     ├── java/com/jss/gateway/
     │   ├── ApiGatewayApplication.java             <-- @SpringBootApplication
     │   ├── config/
-    │   │   ├── CorsConfig.java                    <-- HIGHEST_PRECEDENCE Servlet CorsFilter for UI/browser access
     │   │   └── RouteValidator.java                <-- Central Public vs EMPLOYER vs JOB_SEEKER vs Authenticated rules
     │   ├── exception/
     │   │   └── ErrorResponse.java                 <-- Standard 5-field Lombok DTO (matches auth-service)
     │   ├── filter/
-    │   │   ├── LoggingFilter.java                 <-- Order 1: Logs Method, Path, Identity/Role, Status & Latency (ms)
-    │   │   ├── RateLimitFilter.java               <-- Order 2: Simple single-JVM ConcurrentHashMap Token Bucket (429)
-    │   │   └── JwtAuthenticationFilter.java       <-- Order 3: Public skip, Bearer JWT validation, RBAC, X-Auth-* wrap
+    │   │   └── JwtAuthenticationFilter.java       <-- Public skip, Bearer JWT validation, RBAC, X-Auth-* header wrap
     │   └── util/
     │       ├── JwtUtil.java                       <-- Verifies HS256 JWT via shared jwt.secret & reads claims
     │       └── GatewayErrorWriter.java            <-- Shared helper writing uniform 5-field ErrorResponse JSON
@@ -140,47 +136,27 @@ Every controller endpoint currently implemented across `jss-capstone` maps to on
 
 ## 6. Servlet Filter Pipeline Order & Behavior
 
-Every HTTP request arriving at port `8080` traverses 4 cleanly ordered Servlet filters before Gateway MVC proxies to `lb://...`:
+Every HTTP request arriving at port `8080` passes through our edge security filter before Gateway MVC proxies to `lb://...`:
 
 ```text
 Incoming HTTP Request (:8080)
   │
-  ▼  1. CorsConfig (CorsFilter — Ordered.HIGHEST_PRECEDENCE)
-  │     Allows configured frontend origins (3000, 5173, 4200) & handles preflight OPTIONS
-  │
-  ▼  2. LoggingFilter (OncePerRequestFilter — Order: HIGHEST_PRECEDENCE + 1)
-  │     Starts timer -> runs chain -> logs "[GATEWAY] METHOD /path | Role: ... | Status: 200 | Time: 18 ms"
-  │     (Placed early so blocked 401 / 403 / 429 attempts are ALSO logged!)
-  │
-  ▼  3. RateLimitFilter (OncePerRequestFilter — Order: HIGHEST_PRECEDENCE + 2)
-  │     Single-JVM ConcurrentHashMap<String, TokenBucket> keyed by IP + tier:
-  │       • Auth Burst Guard (POST /api/auth/login, POST /api/auth/register): capacity=5, refill=1 token / 10s
-  │       • General API Tier (all other /api/** routes):                     capacity=30, refill=5 tokens / 1s (6s to fill)
-  │     Bucket empty? -> Immediate 429 Too Many Requests + Retry-After header!
-  │
-  ▼  4. JwtAuthenticationFilter (OncePerRequestFilter — Order: HIGHEST_PRECEDENCE + 3)
-  │     • Skips OPTIONS preflight & RouteValidator.isPublic(path, method) routes
+  ▼  1. JwtAuthenticationFilter (OncePerRequestFilter — Order: HIGHEST_PRECEDENCE + 3)
+  │     • Skips OPTIONS preflight & RouteValidator.resolveRequiredAccess(...) == PUBLIC routes
   │     • Validates Authorization: Bearer <token> via JwtUtil (401 if missing/expired/invalid)
-  │     • Checks RouteValidator.isAuthorized(path, method, role) (403 if wrong role)
+  │     • Checks RouteValidator.isRoleAllowed(requiredAccess, role) (403 if wrong role)
   │     • Strips any client-spoofed X-Auth-* headers & attaches trusted:
   │       X-Auth-User-Id, X-Auth-Username, X-Auth-Role via HttpServletRequestWrapper
   │
-  ▼  5. Gateway MVC Router (spring.cloud.gateway.mvc.routes -> lb://<service>)
+  ▼  2. Gateway MVC Router (spring.cloud.gateway.mvc.routes -> lb://<service>)
         Resolves live host:port via Eureka & forwards request via Tomcat RestClient!
 ```
-
-### Lightweight Rate Limiting Implementation Notes (`RateLimitFilter.java`)
-* **Caller Key Extraction:** Checks `X-Forwarded-For` first (if present, takes the leftmost client IP), otherwise falls back to `request.getRemoteAddr()`.
-* **Two Simple Bucket Tiers:**
-  * `"LOGIN:" + clientIp` for `POST /api/auth/login` and `POST /api/auth/register` (`capacity = 5`, `refill = 0.1 tokens/sec`, i.e., `1 token / 10 sec`, returning `Retry-After: 10`).
-  * `"API:" + clientIp` for all other `/api/**` calls (`capacity = 30`, `refill = 5 tokens/sec`, i.e., `6 seconds` to refill from 0 to 30, returning `Retry-After: 1`).
-* **Thread-Safe & Zero External Dependencies:** Uses standard JDK `ConcurrentHashMap<String, TokenBucket>` with simple synchronized fractional refill inside a tiny inner `TokenBucket` class (`~35–50` lines total, no Redis, no Guava/Bucket4j library needed unless you later decide to swap it out). To avoid unbounded map growth over long runs, a tiny cleanup guard can clear stale buckets when map size exceeds e.g. `10,000` entries.
 
 ---
 
 ## 7. Uniform Error Responses (`ErrorResponse.java`)
 
-All Gateway rejections (`RateLimitFilter` and `JwtAuthenticationFilter`) use `GatewayErrorWriter` to output the **exact same 5-field JSON envelope** already established across Services `8081`–`8087`:
+All Gateway security rejections from `JwtAuthenticationFilter` use `GatewayErrorWriter` to output the **exact same 5-field JSON envelope** already established across Services `8081`–`8087`:
 
 ```json
 {
@@ -194,19 +170,16 @@ All Gateway rejections (`RateLimitFilter` and `JwtAuthenticationFilter`) use `Ga
 
 | Rejection Scenario | Filter Layer | HTTP Status | `error` | Example `message` |
 | :--- | :--- | :--- | :--- | :--- |
-| Bucket exhausted (`0` tokens) | `RateLimitFilter` | `429` | `"Too Many Requests"` | `"Rate limit exceeded. Too many requests—please retry shortly."` |
 | Missing `Authorization: Bearer ` header | `JwtAuthenticationFilter` | `401` | `"Unauthorized"` | `"Authentication required: missing Authorization Bearer header"` |
 | Tampered, malformed, or expired JWT | `JwtAuthenticationFilter` | `401` | `"Unauthorized"` | `"Invalid or expired JWT token"` |
 | Valid JWT with wrong role (`JOB_SEEKER` posting job) | `JwtAuthenticationFilter` | `403` | `"Forbidden"` | `"Access Denied: Role 'JOB_SEEKER' is not authorized for POST /api/jobs"` |
 
 ---
 
-## 8. Gate 1 Alignment Checklist (Locked In)
-
-All **4 alignment points** are now finalized:
+## 8. Alignment Checklist (Locked In) & Future Scope
 
 1. **Shared `jwt.secret` Aligned (`auth-service` Fixed):**
-   Stray trailing space in [auth-service/application.properties](file:///c:/Users/satrajes/OneDrive%20-%20Capgemini/Documents/SpringProject/jss-capstone/auth-service/src/main/resources/application.properties#L30) has been trimmed (`JSSMicroservicesJWTSecretKey2026AuthServiceSecure` — exact 49 chars). Both `auth-service` and `api-gateway` will use this identical key.
+   Stray trailing space in [auth-service/application.properties](file:///c:/Users/satrajes/OneDrive%20-%20Capgemini/Documents/SpringProject/jss-capstone/auth-service/src/main/resources/application.properties#L30) has been trimmed (`JSSMicroservicesJWTSecretKey2026AuthServiceSecure` — exact 49 chars). Both `auth-service` and `api-gateway` use this identical key.
 2. **Profile Registration Flow Locked In:**
    * `POST /api/employers` -> **`EMPLOYER`** JWT only.
    * `POST /api/jobseekers` -> **`JOB_SEEKER`** JWT only.
@@ -214,8 +187,13 @@ All **4 alignment points** are now finalized:
 3. **Candidate Lookup RBAC Locked In:**
    * `GET /api/jobseekers` & `GET /api/jobseekers/search` -> **`EMPLOYER`** only.
    * `GET /api/jobseekers/{id}` -> **Any Authenticated User (`EMPLOYER` or `JOB_SEEKER`)**.
-4. **Rate Limit Thresholds Locked In (`RateLimitFilter.java`):**
-   * **Tier A (`POST /api/auth/login`, `POST /api/auth/register`):** `5 burst`, `1 token / 10s` (`50s` to full).
-   * **Tier B (All other `/api/**` routes):** `30 burst`, `5 tokens / sec` (`6s` to full).
 
-**Gate 1 is locked in — say `"proceed"` whenever you are ready to start Gate 2 code generation for `api-gateway`!**
+> [!TIP]
+> **Future Scope (Removed / Deferred from Current Implementation for Simplicity):**
+> * **Rate Limiting (`RateLimitFilter` — Token Bucket / Redis for multi-instance):** Protect `POST /api/auth/login` & `/register` (`5` burst, `1` token / `10s`) and general `/api/**` routes (`30` burst, `5` tokens / `sec`, `6s` to full) against brute-force attacks and traffic floods with `429 Too Many Requests` + `Retry-After`.
+> * **Centralized CORS (`CorsConfig`):** Add global `CorsFilter` (`FilterRegistrationBean` at `Ordered.HIGHEST_PRECEDENCE`) for frontend browser origins (`localhost:3000`, `5173`, `4200`) once UI development begins.
+> * **Custom Request Logging (`LoggingFilter`):** Re-add single-line Gateway traffic & latency logging (`[GATEWAY] METHOD /path | Role | Status | Time (ms)`).
+> * **Record-Level Ownership (IDOR / BOLA Protection):** Link `authUserId` (from Gateway's verified `X-Auth-User-Id` header) on `Employer` and `JobSeeker` entities so domain services enforce per-owner updates/deletes (e.g., preventing Employer A from modifying/deleting Employer B's jobs or Candidate A from withdrawing Candidate B's applications).
+> * **Automated Filter & Route Tests (`src/test`):** Add JUnit 5 + MockMvc / embedded Tomcat tests (`RouteValidatorTest`, `JwtAuthenticationFilterTest`, `ApiGatewayContextTest`) when adding test suites later.
+
+**Gate 2 Implemented:** `api-gateway` (`8080`) is built and compiles cleanly (`6` Java files).
